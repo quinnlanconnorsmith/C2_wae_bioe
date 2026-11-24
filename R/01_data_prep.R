@@ -86,6 +86,68 @@ archival_essp <- bind_rows(
 ) %>%
   mutate(month = month(date))
 
+# ------------------------------------------------------------
+# Light below the bottom of the light grid
+# The light grids stop at the deepest light sensor (ES 7.2 m,
+# SP 16.6 m), so records deeper than that were joined to no light
+# and therefore have no reaction distance or volume searched
+# (~1.1% of ES records, concentrated in a few deep fish, e.g.
+# ES_69 ~21%). Fill them by continuing Beer-Lambert decay below
+# the grid with the attenuation coefficient at its deepest depth:
+#   I(z) = I(z_bottom) * exp(-k(z_bottom) * (z - z_bottom))
+# then recompute reaction distance and volume searched with the
+# same rules used for every other record (c2_code_clean.R).
+# ------------------------------------------------------------
+
+light_grid_bottom <- function(file, lake_code) {
+  light <- read_csv(file, show_col_types = FALSE) %>%
+    mutate(date_time = ymd_hms(date_time, truncated = 3)) %>%
+    filter(!is.na(date_time))
+  z_bottom <- max(light$depth_m)
+  bottom <- light %>%
+    filter(depth_m == z_bottom) %>%
+    arrange(date_time)
+  # Minutely, as in interp_light_minutely() (linear in time, rule = 2)
+  minute_seq <- seq(min(light$date_time), max(light$date_time), by = "1 min")
+  tibble(lake = lake_code,
+         date_time = minute_seq,
+         z_bottom = z_bottom,
+         I_bottom = approx(bottom$date_time, bottom$I_pred_lux, minute_seq, rule = 2)$y,
+         k_bottom = approx(bottom$date_time, bottom$k_interp,   minute_seq, rule = 2)$y)
+}
+
+light_bottom <- bind_rows(
+  light_grid_bottom("escanaba_light_sum22.csv", "ES"),
+  light_grid_bottom("sparkling_light_sum22.csv", "SP")
+)
+
+n_light_filled <- archival_essp %>%
+  filter(is.na(I_pred_lux)) %>%
+  semi_join(light_bottom, by = c("lake", "date_time")) %>%
+  count(lake, name = "records_filled")
+
+archival_essp <- archival_essp %>%
+  left_join(light_bottom, by = c("lake", "date_time")) %>%
+  mutate(
+    light_extrapolated = is.na(I_pred_lux) & !is.na(I_bottom) &
+                         depth_round > z_bottom,
+    I_pred_lux = if_else(light_extrapolated,
+                         I_bottom * exp(-k_bottom * (depth_round - z_bottom)),
+                         I_pred_lux),
+    reaction_dist_m = if_else(light_extrapolated,
+                              case_when(I_pred_lux <= 0.1 ~ 0.10,
+                                        I_pred_lux <= 1   ~ 0.20,
+                                        I_pred_lux > 1    ~ 0.30),
+                              reaction_dist_m),
+    volume_searched_m3 = if_else(light_extrapolated,
+                                 pi * reaction_dist_m^2 * distance_m,
+                                 volume_searched_m3)
+  ) %>%
+  select(-z_bottom, -I_bottom, -k_bottom)
+
+print(n_light_filled)
+rm(light_bottom); gc()
+
 # Fish present in all of May-Sept (drops the 4 McD fish)
 fish_full_season <- archival_essp %>%
   filter(month %in% 5:9) %>%
@@ -108,7 +170,12 @@ valid_fish <- fish_traits %>%
          !is.na(tl_pre)) %>%
   select(fish_id, lake, tl_pre)
 
-# Hourly fish summaries used by the consequences analysis
+# Hourly fish summaries used by the consequences analysis.
+# Each record's volume_searched_m3 covers the time since the
+# previous record (dt_sec: usually 480 s, sometimes 60-1200 s), so
+# volumes are SUMMED, not averaged, to get the volume per hour.
+# volume_m3_h divides by the seconds covered, so an hour with 7
+# records (3,360 s) or a partial hour is still on a per-hour basis.
 archival_essp_hourly <- archival_essp_full %>%
   group_by(fish_id, lake, year, date, hour_time) %>%
   summarise(
@@ -116,15 +183,24 @@ archival_essp_hourly <- archival_essp_full %>%
     mean_depth = mean(depth_corr, na.rm = TRUE),
     mean_light = mean(I_pred_lux, na.rm = TRUE),
     mean_speed = mean(swim_speed_m_s, na.rm = TRUE),
-    mean_volume = mean(volume_searched_m3, na.rm = TRUE),
+    volume_m3 = if (all(is.na(volume_searched_m3))) NA_real_
+                else sum(volume_searched_m3, na.rm = TRUE),
+    record_secs = sum(dt_sec[!is.na(volume_searched_m3)], na.rm = TRUE),
     total_distance = sum(distance_m, na.rm = TRUE),
     n_obs = n(),
     .groups = "drop"
-  )
+  ) %>%
+  mutate(volume_m3_h = if_else(record_secs > 0,
+                               volume_m3 / record_secs * 3600,
+                               NA_real_))
 
+# Total volume searched in each fish-hour (sum of its records).
+# Hours with no usable records (e.g. no depth, so no light or
+# volume) are NA rather than 0, so they count as missing data.
 archival_hourly_search <- archival_essp_full %>%
   group_by(lake, fish_id, hour_time) %>%
-  summarise(mean_search = sum(volume_searched_m3, na.rm = TRUE),
+  summarise(hour_volume_m3 = if (all(is.na(volume_searched_m3))) NA_real_
+                             else sum(volume_searched_m3, na.rm = TRUE),
             .groups = "drop")
 
 save_derived(archival_essp_full, "archival_essp_full")
@@ -236,6 +312,19 @@ temp_vertical <- temp_obs %>%
     interp_vertical_profile(.x, grid_i)
   }) %>%
   ungroup()
+
+# Escanaba's shallowest temperature logger is at 1 m and profiles
+# are not extrapolated, so ES has no 0 m temperature. The 0-1 m
+# layer takes the 1 m temperature for each hour.
+temp_vertical <- bind_rows(
+  temp_vertical,
+  temp_vertical %>%
+    filter(lake == "ES", depth_m == 1) %>%
+    anti_join(temp_vertical %>% filter(lake == "ES", depth_m == 0),
+              by = c("lake", "datetime_hour")) %>%
+    mutate(depth_m = 0)
+) %>%
+  arrange(lake, datetime_hour, depth_m)
 
 # ... and to 0.1 m (used for the environmental performance grid).
 # depth_m is rounded so it joins exactly to the 0.1 m light data
@@ -415,6 +504,38 @@ fish_do %>%
 
 fish_do <- fish_do %>% filter(!is.na(do_mgl))
 
+# ------------------------------------------------------------
+# Diel DO cycle
+# The weekly profiles give one DO value per depth per day. An
+# average diel cycle per lake, from minute-resolution sondes
+# deployed 27 Jun-18 Aug 2024 (es_oxo_combine.csv,
+# sp_oxo_combine.csv), is added at every depth. The profile value
+# is treated as the daily mean and kept as do_profile_mgl;
+# do_mgl now includes the cycle. See 04_do_diel_explore.R for the
+# figures and the comparison with profile-only DO.
+# Caveats: different year (2024), sondes no deeper than 4 m, only
+# 2 sondes in SP, and profiles were taken around midday (~0.08 mg/L
+# ES and ~0.26 mg/L SP above the daily mean).
+# ------------------------------------------------------------
+
+diel_cycle <- read_sondes(clock_corrected = TRUE) %>%
+  make_anomalies() %>%
+  make_cycle() %>%
+  pluck("lake")
+
+diel_cycle %>%
+  group_by(lake) %>%
+  summarise(sensors = first(n_sensors),
+            low_time_h = tod_bin[which.min(do_anom)] / 60,
+            peak_time_h = tod_bin[which.max(do_anom)] / 60,
+            amplitude_mg_l = max(do_anom) - min(do_anom),
+            .groups = "drop") %>%
+  print()
+
+oxygen_interp <- add_diel(oxygen_interp, "datetime", diel_cycle)
+fish_do <- add_diel(fish_do, "date_time", diel_cycle)
+
+save_derived(diel_cycle, "diel_cycle")
 save_derived(oxygen_interp, "oxygen_interp")
 save_derived(fish_do, "fish_do")
 
