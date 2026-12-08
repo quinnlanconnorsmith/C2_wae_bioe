@@ -632,6 +632,70 @@ p_strategy_size_adj <- plot_strategy_both(
 
 p_strategy_size_adj
 
+# ------------------------------------------------------------
+# Size-scaling relationships behind the size-adjusted map:
+# log mean daily value against log mass, with the pooled fit
+# (both lakes) whose residuals give the size-adjusted values.
+# ------------------------------------------------------------
+
+scaling_df <- df_strategy_size_adj %>%
+  select(fish_id, lake, mass_g, Energy = mean_energy, Volume = mean_volume) %>%
+  pivot_longer(c(Energy, Volume), names_to = "measure", values_to = "value")
+
+scaling_labels <- tibble(
+  measure = c("Energy", "Volume"),
+  label = c(
+    sprintf("slope = %.2f, R² = %.2f", coef(fit_energy_size)[2],
+            summary(fit_energy_size)$r.squared),
+    sprintf("slope = %.2f, R² = %.2f", coef(fit_volume_size)[2],
+            summary(fit_volume_size)$r.squared)
+  )
+)
+
+p_size_scaling <- ggplot(scaling_df, aes(mass_g, value)) +
+  geom_smooth(method = "lm", formula = y ~ x, color = "black",
+              fill = "grey80", linewidth = 0.7) +
+  geom_point(aes(color = lake), size = 2.5, alpha = 0.85) +
+  geom_text(data = scaling_labels, aes(label = label),
+            x = -Inf, y = Inf, hjust = -0.05, vjust = 1.5,
+            size = 4, inherit.aes = FALSE) +
+  scale_x_log10() +
+  scale_y_log10() +
+  scale_color_manual(values = c("ES" = "chocolate", "SP" = "dodgerblue4"),
+                     labels = c("ES" = "Escanaba", "SP" = "Sparkling")) +
+  facet_wrap(~ measure, scales = "free_y",
+             labeller = as_labeller(c(Energy = "Mean energy required (J/day)",
+                                      Volume = "Mean volume searched (m³/day)")),
+             strip.position = "left") +
+  labs(x = "Body mass (g, log scale)", y = NULL, color = "Lake") +
+  theme_classic() +
+  theme(strip.placement = "outside",
+        strip.background = element_blank(),
+        strip.text = element_text(size = 13),
+        axis.title = element_text(size = 13),
+        axis.text = element_text(size = 11))
+
+p_size_scaling
+
+strategy_fig_dir <- "figures/strategy"
+dir.create(strategy_fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+strategy_figs <- list(
+  strategy_map_absolute = p_strategy_both,
+  strategy_map_per_gram = p_strategy_per_g,
+  strategy_map_size_adjusted = p_strategy_size_adj
+)
+for (nm in names(strategy_figs)) {
+  for (ext in c("png", "pdf")) {
+    ggsave(file.path(strategy_fig_dir, paste0(nm, ".", ext)),
+           strategy_figs[[nm]], width = 8, height = 6.5, dpi = 300)
+  }
+}
+for (ext in c("png", "pdf")) {
+  ggsave(file.path(strategy_fig_dir, paste0("strategy_size_scaling.", ext)),
+         p_size_scaling, width = 10, height = 4.5, dpi = 300)
+}
+
 # Save per-fish consequences for 05_habitat_consequence_link.R
 fish_consequences <- df_strategy_size_adj %>%
   transmute(fish_id, lake, tl_pre, mass_g,
@@ -707,13 +771,48 @@ env_perf %>% count(lake)
 # distributions are the same, with a far smaller table.
 # ------------------------------------------------------------
 
-env_pop <- env_perf %>%
+# Volume weight of each temperature (to 0.01 C) in each lake
+env_temp_weights <- env_perf %>%
   mutate(temp_c = round(temp_c, 2)) %>%
   group_by(lake, temp_c) %>%
-  summarise(vol_weight = sum(vol_weight, na.rm = TRUE), .groups = "drop") %>%
+  summarise(vol_weight = sum(vol_weight, na.rm = TRUE), .groups = "drop")
+
+env_pop <- env_temp_weights %>%
   inner_join(valid_fish, by = "lake", relationship = "many-to-many") %>%
   mutate(mass_g = length_mm_to_mass_g(tl_pre),
          E_kJ_h = energy_kJ_h(mass_g, temp_c))
+
+# ------------------------------------------------------------
+# Energy at a focal fish's own mass (for the density figures)
+# Energy depends on mass only through W^(1 + RB), at any
+# temperature, so:
+#   - availability for a fish = the lake's volume-weighted
+#     temperatures run through energy_kJ_h() at that fish's mass;
+#   - the population's hourly energy is put on the focal fish's
+#     mass by multiplying each fish-hour by
+#     (focal mass / that fish's mass)^(1 + RB).
+# Each panel then compares fish, population and lake at one size.
+# `focal` needs columns lake, mass_g and a panel key (`key`).
+# ------------------------------------------------------------
+
+energy_mass_exp <- 1 + RB
+
+energy_available_at_mass <- function(focal, key) {
+  focal %>%
+    distinct(lake, .data[[key]], mass_g) %>%
+    inner_join(env_temp_weights, by = "lake", relationship = "many-to-many") %>%
+    filter(vol_weight > 0) %>%
+    mutate(E_kJ_h = energy_kJ_h(mass_g, temp_c))
+}
+
+population_energy_at_mass <- function(obs, focal, key) {
+  obs %>%
+    filter(is.finite(E_kJ_h)) %>%
+    select(lake, E_kJ_h, src_mass_g = mass_g) %>%
+    inner_join(focal %>% distinct(lake, .data[[key]], focal_mass_g = mass_g),
+               by = "lake", relationship = "many-to-many") %>%
+    mutate(E_kJ_h = E_kJ_h * (focal_mass_g / src_mass_g)^energy_mass_exp)
+}
 
 # Availability for a single reference-size fish (440 mm)
 tl_ref <- 440
@@ -1329,17 +1428,13 @@ obs_density <- obs_fish %>%
 # 3. Plotting function
 # --------------------------------------------------
 
+# Energy is shown at each panel fish's own mass: its availability
+# and the population curve are both put on that fish's mass (see
+# energy_available_at_mass() above). Volume searched does not
+# depend on size, so it uses one availability and one population
+# curve for every panel.
 plot_all_fish <- function(lake_name, metric, x_label) {
-  
-  # Environmental availability
-  env_lake <- env_reference %>%
-    filter(
-      lake == lake_name,
-      is.finite(.data[[metric]]),
-      is.finite(vol_weight),
-      vol_weight > 0
-    )
-  
+
   # All observed fish in this lake
   obs_lake <- obs_fish %>%
     filter(
@@ -1348,63 +1443,76 @@ plot_all_fish <- function(lake_name, metric, x_label) {
       !is.na(fish_id)
     ) %>%
     mutate(fish_id = as.character(fish_id))
-  
-  # Calculate the population-level density independently
-  pop_density <- density(
-    obs_lake[[metric]],
-    na.rm = TRUE,
-    n = 512
-  )
-  
-  pop_df <- data.frame(
-    x = pop_density$x,
-    y = pop_density$y
-  )
-  
-  # Precompute each individual fish's density
+
+  dens_df <- function(x, w = NULL) {
+    if (!is.null(w)) w <- w / sum(w)
+    d <- suppressWarnings(density(x, weights = w, n = 512))
+    tibble(x = d$x, y = d$y)
+  }
+
+  if (metric == "E_kJ_h") {
+    focal <- obs_lake %>% distinct(lake, fish_id, mass_g)
+
+    # Availability at each fish's mass, one curve per panel
+    env_df <- energy_available_at_mass(focal, "fish_id") %>%
+      group_by(fish_id) %>%
+      group_modify(~ dens_df(.x$E_kJ_h, .x$vol_weight)) %>%
+      ungroup()
+
+    # Population use at each fish's mass, one curve per panel
+    pop_df <- population_energy_at_mass(obs_lake, focal, "fish_id") %>%
+      group_by(fish_id) %>%
+      group_modify(~ dens_df(.x$E_kJ_h)) %>%
+      ungroup()
+  } else {
+    env_lake <- env_reference %>%
+      filter(
+        lake == lake_name,
+        is.finite(.data[[metric]]),
+        is.finite(vol_weight),
+        vol_weight > 0
+      )
+    env_df <- dens_df(env_lake[[metric]], env_lake$vol_weight)
+    pop_df <- dens_df(obs_lake[[metric]])
+  }
+
+  # Each individual fish's density
   individual_df <- obs_lake %>%
     group_by(fish_id) %>%
-    group_modify(~ {
-      d <- density(.x[[metric]], na.rm = TRUE, n = 512)
-      data.frame(x = d$x, y = d$y)
-    }) %>%
+    group_modify(~ dens_df(.x[[metric]])) %>%
     ungroup()
-  
+
   ggplot() +
     # Environmental availability
-    geom_density(
-      data = env_lake,
-      aes(
-        x = .data[[metric]],
-        weight = vol_weight
-      ),
+    geom_area(
+      data = env_df,
+      aes(x = x, y = y),
       fill = "grey75",
       color = "grey50",
       alpha = 0.6,
       linewidth = 0.5
     ) +
-    
+
     # Population-level observed use
     geom_line(
       data = pop_df,
       aes(x = x, y = y),
       color = "steelblue",
       linetype = "dashed",
-      linewidth = 0.9,
-      inherit.aes = FALSE
+      linewidth = 0.9
     ) +
-    
+
     # Individual fish
     geom_line(
       data = individual_df,
-      aes(x = x, y = y, group = fish_id),
+      aes(x = x, y = y),
       color = "black",
       linewidth = 0.65
     ) +
-    
+
     facet_wrap(~fish_id, ncol = 6) +
     labs(
-      title = paste(lake_name, "-", x_label),
+      title = c(ES = "Escanaba Lake", SP = "Sparkling Lake")[[lake_name]],
       x = x_label,
       y = "Density"
     ) +
@@ -1446,6 +1554,24 @@ print(ES_volume_all)
 print(SP_volume_all)
 print(ES_energy_all)
 print(SP_energy_all)
+
+# Supplementary figures: every fish in each lake
+supp_fig_dir <- "figures/consequences_density_all"
+dir.create(supp_fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+all_fish_figs <- list(
+  all_fish_volume_ES = ES_volume_all,
+  all_fish_volume_SP = SP_volume_all,
+  all_fish_energy_ES = ES_energy_all,
+  all_fish_energy_SP = SP_energy_all
+)
+for (nm in names(all_fish_figs)) {
+  n_rows <- ceiling(n_distinct(all_fish_figs[[nm]]$layers[[3]]$data$fish_id) / 6)
+  for (ext in c("png", "pdf")) {
+    ggsave(file.path(supp_fig_dir, paste0(nm, ".", ext)),
+           all_fish_figs[[nm]], width = 12, height = 1.9 * n_rows + 1, dpi = 300)
+  }
+}
 
 # Selected fish: Average vs Extreme in each lake
 
@@ -1666,7 +1792,10 @@ fish_groups_plot <- fish_groups %>%
       levels = paste(lake, fish_id, sep = "_")
     ),
     panel_label = paste0(c(ES = "Escanaba", SP = "Sparkling")[lake], ", ", type)
-  )
+  ) %>%
+  left_join(valid_fish %>% transmute(fish_id = as.character(fish_id),
+                                     mass_g = length_mm_to_mass_g(tl_pre)),
+            by = "fish_id")
 
 # Individual fish observations
 individual_plot <- obs_fish %>%
@@ -1684,7 +1813,9 @@ individual_plot <- obs_fish %>%
     by = c("lake", "fish_id")
   )
 
-# Population-level use, repeated for each selected fish in its lake
+# Population-level use, repeated for each selected fish in its lake.
+# Energy is put on the panel fish's mass (see
+# population_energy_at_mass()); volume is size-independent.
 population_plot <- obs_fish %>%
   filter(
     lake %in% c("ES", "SP"),
@@ -1694,14 +1825,15 @@ population_plot <- obs_fish %>%
   mutate(lake = as.character(lake)) %>%
   inner_join(
     fish_groups_plot %>%
-      distinct(lake, panel, panel_label),
+      distinct(lake, panel, panel_label, focal_mass_g = mass_g),
     by = "lake",
     relationship = "many-to-many"
-  )
+  ) %>%
+  mutate(E_kJ_h = E_kJ_h * (focal_mass_g / mass_g)^energy_mass_exp)
 
 # Environmental availability, weighted by available habitat volume.
 # Volume searched comes from env_perf (size-independent); energetic
-# requirement comes from env_pop (all valid fish in the lake).
+# requirement is the lake's temperatures at the panel fish's mass.
 add_panels <- function(df) {
   df %>%
     filter(lake %in% c("ES", "SP"),
@@ -1721,10 +1853,9 @@ available_plot <- list(
     filter(is.finite(volume_m3_h)) %>%
     select(lake, volume_m3_h, vol_weight) %>%
     add_panels(),
-  E_kJ_h = env_pop %>%
+  E_kJ_h = energy_available_at_mass(fish_groups_plot, "panel") %>%
     filter(is.finite(E_kJ_h)) %>%
-    select(lake, E_kJ_h, vol_weight) %>%
-    add_panels()
+    select(lake, panel, E_kJ_h, vol_weight)
 )
 
 # Shared theme, matching the habitat density figure (02_habitat_use.R):
