@@ -148,6 +148,45 @@ archival_essp <- archival_essp %>%
 print(n_light_filled)
 rm(light_bottom); gc()
 
+# ------------------------------------------------------------
+# Swim speed, distance and volume searched, recomputed from the
+# FB4 respiration above (the speeds in the archival CSVs were made
+# with an earlier respiration equation in c2_code_clean.R).
+#   Field metabolism = alpha x respiration, so swimming cost =
+#   (alpha - 1) x respiration (J/h). Swimming cost ~ k * U^3, with
+#   k calibrated so the mean swimming cost of fish-hours at
+#   19-21 C gives U = 0.4 m/s; U capped at 1 m/s.
+#   distance = U x seconds since the fish's previous record;
+#   volume searched = pi x reaction distance^2 x distance.
+# Reaction distance (stepped by light) is unchanged.
+# ------------------------------------------------------------
+
+swim_alpha <- 2      # field metabolic multiplier
+swim_U_ref <- 0.4    # m/s at 19-21 C
+swim_U_max <- 1      # m/s
+
+swim_hourly <- respiration %>%
+  mutate(swim_J_h = (swim_alpha - 1) * R_gO2_g_h * OXY_KJ * 1000 * mass_g)
+
+swim_k <- swim_hourly %>%
+  filter(mean_temp > 19, mean_temp < 21) %>%
+  summarise(ref = mean(swim_J_h, na.rm = TRUE)) %>%
+  pull(ref) / swim_U_ref^3
+
+swim_hourly <- swim_hourly %>%
+  transmute(fish_id, hour_time,
+            swim_speed_new = pmin((swim_J_h / swim_k)^(1/3), swim_U_max))
+
+archival_essp <- archival_essp %>%
+  left_join(swim_hourly, by = c("fish_id", "hour_time")) %>%
+  mutate(swim_speed_m_s = swim_speed_new,
+         distance_m = swim_speed_m_s * dt_sec,
+         volume_searched_m3 = pi * reaction_dist_m^2 * distance_m) %>%
+  select(-swim_speed_new)
+
+summary(archival_essp$swim_speed_m_s)
+rm(swim_hourly); gc()
+
 # Fish present in all of May-Sept (drops the 4 McD fish)
 fish_full_season <- archival_essp %>%
   filter(month %in% 5:9) %>%

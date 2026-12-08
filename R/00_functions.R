@@ -46,12 +46,31 @@ length_mm_to_mass_g <- function(tl_mm, a = lw_a, b = lw_b) {
   a * ((tl_mm / 10) ^ b)
 }
 
-TF_calc <- function(T_C, RTO, RTM) {
-  ((T_C - RTO) / (RTM - RTO)) / (1 - ((T_C - RTO) / (RTM - RTO)))
+# Temperature function of FB4 respiration Equation 2 (Kitchell et
+# al. 1977), the equation FB4 uses for walleye:
+#   V = (RTM - T) / (RTM - RTO)
+#   Z = ln(RQ) * (RTM - RTO);  Y = ln(RQ) * (RTM - RTO + 2)
+#   X = Z^2 * (1 + sqrt(1 + 40 / Y))^2 / 400
+#   f(T) = V^X * exp(X * (1 - V))
+# f = 1 at RTO and 0 at RTM; temperatures at or above RTM give 0.
+TF_calc <- function(T_C, RTO, RTM, RQ) {
+  V <- pmax((RTM - T_C) / (RTM - RTO), 0)
+  Z <- log(RQ) * (RTM - RTO)
+  Y <- log(RQ) * (RTM - RTO + 2)
+  X <- (Z^2 * (1 + sqrt(1 + 40 / Y))^2) / 400
+  V^X * exp(X * (1 - V))
 }
 
+# FB4 respiration is a daily rate (g O2 per g fish per day)
+respiration_FB4_daily <- function(W_g, T_C, RA, RB, RQ, RTO, RTM, ACT) {
+  RA * (W_g ^ RB) * TF_calc(T_C, RTO, RTM, RQ) * ACT
+}
+
+# Hourly rate (g O2 per g fish per hour) = daily rate / 24.
+# Every analysis works with hourly values (R_gO2_g_h), so this is
+# the function the scripts call.
 respiration_FB4 <- function(W_g, T_C, RA, RB, RQ, RTO, RTM, ACT) {
-  RA * (W_g ^ RB) * exp(RQ * TF_calc(T_C, RTO, RTM)) * ACT
+  respiration_FB4_daily(W_g, T_C, RA, RB, RQ, RTO, RTM, ACT) / 24
 }
 
 # Hourly energetic requirement (kJ/h) for a fish of a given mass

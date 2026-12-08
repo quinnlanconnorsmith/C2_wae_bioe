@@ -197,13 +197,13 @@ summary(df_energy_swim$swim_speed_m_s)
 fish_search_means <- archival_hourly_search %>%
   group_by(lake, fish_id) %>%
   summarise(
-    fish_mean_search = mean(mean_search, na.rm = TRUE),
+    fish_mean_hour_volume = mean(hour_volume_m3, na.rm = TRUE),
     .groups = "drop"
   )
 
 archival_hourly_search <- archival_hourly_search %>%
   left_join(fish_search_means, by = c("lake", "fish_id")) %>%
-  arrange(lake, fish_mean_search) %>%
+  arrange(lake, fish_mean_hour_volume) %>%
   mutate(fish_id = factor(fish_id, levels = unique(fish_id)))
 
 #Plotting the two together 
@@ -213,15 +213,38 @@ df_volume_energy_hourly <- df_energy_swim %>%
   left_join(archival_hourly_search,
             by = c("fish_id", "hour_time"))
 
+# Daily totals = sums of the hourly totals (hourly J/h and J/g/h
+# summed over 24 h give J/day and J/g/day). Days with fewer than
+# 23 hours of both energy and volume are dropped (mostly first and
+# last days of tracking), so partial days do not pull daily means
+# and CVs down.
 df_volume_energy_daily <- df_volume_energy_hourly %>%
   group_by(lake, fish_id, date) %>%
   summarise(
-    daily_volume = sum(mean_search, na.rm = TRUE),
+    daily_volume = sum(hour_volume_m3, na.rm = TRUE),
     daily_swim_J = sum(swim_J_h, na.rm = TRUE),
     daily_E_J = sum(E_J_h, na.rm = TRUE),
-    daily_E_J_g = sum(E_J_g_h, na.rm = TRUE),  # convert hourly to daily - sum or mean*24??
+    daily_E_J_g = sum(E_J_g_h, na.rm = TRUE),
+    n_hours_energy = n(),
+    n_hours_volume = sum(!is.na(hour_volume_m3)),
     .groups = "drop"
   )
+
+df_volume_energy_daily %>%
+  count(complete_day = n_hours_energy >= 23 & n_hours_volume >= 23) %>%
+  print()
+
+df_volume_energy_daily <- df_volume_energy_daily %>%
+  filter(n_hours_energy >= 23, n_hours_volume >= 23)
+
+# Daily totals per fish for 10_consequence_stats.R
+save_derived(
+  df_volume_energy_daily %>%
+    filter(!is.na(lake)) %>%
+    transmute(fish_id = as.character(fish_id), lake, date,
+              daily_volume_m3 = daily_volume, daily_E_J),
+  "fish_daily_consequences"
+)
 
 #Plot faily 
 ggplot(  na.omit(df_volume_energy_daily[, c("daily_volume",
@@ -458,6 +481,168 @@ ggplot(df_strategy_clean,
     legend.text = element_text(size = 11)
   )
 
+# ------------------------------------------------------------
+# Combined strategy map: both lakes on one figure
+# Each fish's mean daily energy and volume are divided by the mean
+# across ALL fish in both lakes (each fish weighted equally), so
+# the two lakes share one reference point. Colour = lake,
+# point size = fish total length.
+# ------------------------------------------------------------
+
+df_strategy_both <- df_volume_energy_cv %>%
+  filter(!is.na(lake)) %>%
+  mutate(fish_id = as.character(fish_id)) %>%
+  left_join(fish_traits %>% select(fish_id, tl_pre), by = "fish_id") %>%
+  mutate(
+    rel_energy = mean_energy / mean(mean_energy, na.rm = TRUE),
+    rel_volume = mean_volume / mean(mean_volume, na.rm = TRUE)
+  )
+
+# Fish per lake and how many fall in each quadrant
+df_strategy_both %>%
+  mutate(quadrant = case_when(
+    rel_energy <  1 & rel_volume >= 1 ~ "Low energy, high volume (green)",
+    rel_energy >= 1 & rel_volume <  1 ~ "High energy, low volume (red)",
+    TRUE                              ~ "Mixed (yellow)"
+  )) %>%
+  count(lake, quadrant) %>%
+  print()
+
+quad_both <- tibble(
+  xmin = c(-Inf, 1, -Inf, 1),
+  xmax = c(1, Inf, 1, Inf),
+  ymin = c(1, -Inf, -Inf, 1),
+  ymax = c(Inf, 1, 1, Inf),
+  fill_col = c("green", "red", "yellow", "yellow")
+)
+
+plot_strategy_both <- function(df, x_lab, y_lab) {
+  ggplot(df, aes(rel_energy, rel_volume)) +
+    geom_rect(data = quad_both,
+              aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax,
+                  fill = fill_col),
+              alpha = 0.2, inherit.aes = FALSE) +
+    scale_fill_identity() +
+    geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
+    geom_vline(xintercept = 1, linetype = "dashed", color = "grey40") +
+    geom_point(aes(color = lake, size = tl_pre), alpha = 0.85) +
+    scale_color_manual(values = c("ES" = "chocolate", "SP" = "dodgerblue4"),
+                       labels = c("ES" = "Escanaba", "SP" = "Sparkling")) +
+    scale_size_continuous(range = c(1.5, 7)) +
+    labs(x = x_lab, y = y_lab, color = "Lake", size = "Total length (mm)") +
+    theme_classic() +
+    theme(
+      axis.title = element_text(size = 14),
+      axis.text = element_text(size = 12),
+      legend.title = element_text(size = 13),
+      legend.text = element_text(size = 11)
+    )
+}
+
+p_strategy_both <- plot_strategy_both(
+  df_strategy_both,
+  "Mean energy required (relative to both-lake mean)",
+  "Mean volume searched (relative to both-lake mean)"
+)
+
+p_strategy_both
+
+# ------------------------------------------------------------
+# Mass-specific version of the combined map
+# Energy and volume per gram of fish (mass from length), each
+# relative to the mean across all fish in both lakes.
+# NOTE: FB4 respiration per gram falls with body mass (RB = -0.2),
+# so per-gram values are still strongly size-dependent, in the
+# opposite direction (r with length: energy -0.97, volume -0.92).
+# ------------------------------------------------------------
+
+df_strategy_per_g <- df_strategy_both %>%
+  mutate(
+    mass_g = length_mm_to_mass_g(tl_pre),
+    energy_per_g = mean_energy / mass_g,   # J g-1 day-1
+    volume_per_g = mean_volume / mass_g,   # m3 g-1 day-1
+    rel_energy = energy_per_g / mean(energy_per_g, na.rm = TRUE),
+    rel_volume = volume_per_g / mean(volume_per_g, na.rm = TRUE)
+  )
+
+df_strategy_per_g %>%
+  summarise(r_length_energy = cor(tl_pre, energy_per_g),
+            r_length_volume = cor(tl_pre, volume_per_g)) %>%
+  print()
+
+p_strategy_per_g <- plot_strategy_both(
+  df_strategy_per_g,
+  "Mean energy required per gram (relative to both-lake mean)",
+  "Mean volume searched per gram (relative to both-lake mean)"
+)
+
+p_strategy_per_g
+
+# ------------------------------------------------------------
+# Size-adjusted version of the combined map
+# Energy and volume each scale with body mass. A line is fitted
+# across all fish from both lakes (log value ~ log mass); each
+# fish is then shown as observed / expected for its size
+# (= exp(residual)). 1 = what a fish of that size typically needs
+# or searches; above 1 = more than expected. The fit is pooled
+# across lakes so differences between lakes stay in the residuals,
+# but lake and size overlap (Sparkling fish are larger), so some
+# lake difference may be absorbed by the size line.
+# ------------------------------------------------------------
+
+df_strategy_size_adj <- df_strategy_both %>%
+  mutate(mass_g = length_mm_to_mass_g(tl_pre))
+
+fit_energy_size <- lm(log(mean_energy) ~ log(mass_g), data = df_strategy_size_adj)
+fit_volume_size <- lm(log(mean_volume) ~ log(mass_g), data = df_strategy_size_adj)
+
+# Scaling exponents (slope of log value on log mass) and fit
+tibble(
+  measure = c("Energy", "Volume"),
+  exponent = c(coef(fit_energy_size)[2], coef(fit_volume_size)[2]),
+  r_squared = c(summary(fit_energy_size)$r.squared, summary(fit_volume_size)$r.squared)
+) %>%
+  print()
+
+df_strategy_size_adj <- df_strategy_size_adj %>%
+  mutate(
+    rel_energy = exp(resid(fit_energy_size)),
+    rel_volume = exp(resid(fit_volume_size))
+  )
+
+# Check: adjusted values should no longer track length
+df_strategy_size_adj %>%
+  summarise(r_length_energy = cor(tl_pre, rel_energy),
+            r_length_volume = cor(tl_pre, rel_volume)) %>%
+  print()
+
+df_strategy_size_adj %>%
+  group_by(lake) %>%
+  summarise(fish = n(),
+            mean_rel_energy = mean(rel_energy),
+            mean_rel_volume = mean(rel_volume),
+            .groups = "drop") %>%
+  print()
+
+p_strategy_size_adj <- plot_strategy_both(
+  df_strategy_size_adj,
+  "Energy required relative to expected for fish size",
+  "Volume searched relative to expected for fish size"
+)
+
+p_strategy_size_adj
+
+# Save per-fish consequences for 05_habitat_consequence_link.R
+fish_consequences <- df_strategy_size_adj %>%
+  transmute(fish_id, lake, tl_pre, mass_g,
+            mean_energy_J_day = mean_energy,
+            mean_volume_m3_day = mean_volume,
+            cv_energy, cv_volume,
+            energy_size_adj = rel_energy,
+            volume_size_adj = rel_volume)
+
+save_derived(fish_consequences, "fish_consequences")
+
 ####Lake-wide environmental performance (availability)####
 
 # Every hour x 0.1 m cell in each lake, with swim speed, reaction
@@ -560,8 +745,7 @@ obs_fish <- archival_essp_hourly %>%
   left_join(valid_fish, by = c("fish_id", "lake")) %>%
   mutate(mass_g = length_mm_to_mass_g(tl_pre),
          R_gO2_g_h = respiration_FB4(mass_g, mean_temp, RA, RB, RQ, RTO, RTM, ACT),
-         E_kJ_h = (R_gO2_g_h * OXY_KJ) * mass_g,
-         volume_m3_h = mean_volume)
+         E_kJ_h = (R_gO2_g_h * OXY_KJ) * mass_g)
 
 ####Pareto Frontier####
 
@@ -1267,14 +1451,15 @@ print(SP_energy_all)
 
 # --------------------------------------------------
 # 1. Define the four fish to plot
+# (same example fish as the habitat density and trajectory figures)
 # --------------------------------------------------
 
 fish_groups <- tibble::tribble(
   ~lake, ~type,      ~fish_id,
-  "ES",  "Average",  "ES_04",
-  "ES",  "Extreme",  "ES_03",
-  "SP",  "Average",  "SP_29",
-  "SP",  "Extreme",  "SP_02"
+  "ES",  "Average",  "ES_74",
+  "ES",  "Extreme",  "ES_70",
+  "SP",  "Average",  "SP_54",
+  "SP",  "Extreme",  "SP_40"
 )
 
 # --------------------------------------------------
@@ -1480,7 +1665,7 @@ fish_groups_plot <- fish_groups %>%
       paste(lake, fish_id, sep = "_"),
       levels = paste(lake, fish_id, sep = "_")
     ),
-    panel_label = paste(lake, type, sep = "\n")
+    panel_label = paste0(c(ES = "Escanaba", SP = "Sparkling")[lake], ", ", type)
   )
 
 # Individual fish observations
@@ -1542,28 +1727,20 @@ available_plot <- list(
     add_panels()
 )
 
-# Shared theme matching the reference layout
-plot_theme <- theme_classic(base_size = 11) +
+# Shared theme, matching the habitat density figure (02_habitat_use.R):
+# larger axis text and each row (metric) outlined
+plot_theme <- theme_classic(base_size = 14) +
   theme(
     legend.position = "none",
-    strip.background = element_rect(
-      fill = "white",
-      color = "black",
-      linewidth = 0.6
-    ),
-    strip.text = element_text(
-      face = "bold",
-      size = 10,
-      lineheight = 0.95,
-      margin = margin(3, 2, 3, 2)
-    ),
-    axis.title = element_text(size = 11),
-    axis.text = element_text(color = "black", size = 9),
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold", size = 13),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(color = "black", size = 12),
     axis.title.x = element_text(margin = margin(t = 5)),
     axis.title.y = element_text(margin = margin(r = 5)),
-    panel.spacing.x = grid::unit(0.15, "cm"),
-    panel.spacing.y = grid::unit(0.35, "cm"),
-    plot.margin = margin(4, 4, 4, 4)
+    panel.spacing.x = grid::unit(1, "lines"),
+    plot.background = element_rect(fill = "white", colour = "black", linewidth = 0.9),
+    plot.margin = margin(8, 12, 8, 8)
   )
 
 # Function to plot each metric
@@ -1629,11 +1806,12 @@ volume_average_extreme <- plot_metric(
   expression("Volume searched (m"^3*"/h)")
 )
 
-# Bottom row: energetic requirements
+# Bottom row: energetic requirements (column labels on the top row only)
 energy_average_extreme <- plot_metric(
   "E_kJ_h",
   "Energetic requirement (kJ/h)"
-)
+) +
+  theme(strip.text = element_blank())
 
 # Combine into one figure, without a legend
 combined_average_extreme <-
@@ -1645,6 +1823,13 @@ combined_average_extreme <-
   )
 
 combined_average_extreme
+
+conseq_fig_dir <- "figures/consequences_density"
+dir.create(conseq_fig_dir, recursive = TRUE, showWarnings = FALSE)
+ggsave(file.path(conseq_fig_dir, "selected_fish_consequences.png"),
+       combined_average_extreme, width = 12, height = 7, dpi = 300)
+ggsave(file.path(conseq_fig_dir, "selected_fish_consequences.pdf"),
+       combined_average_extreme, width = 12, height = 7)
 
 ####Quantile summary of the three distributions####
 

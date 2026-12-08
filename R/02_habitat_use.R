@@ -507,7 +507,7 @@ fish_do_ind_SP <- fish_do %>%
 # define groups
 fish_groups <- tibble::tribble(
   ~lake, ~type,      ~fish_id,
-  "ES",  "Average",  "ES_03",
+  "ES",  "Average",  "ES_74",
   "ES",  "Extreme",  "ES_70",
   "SP",  "Average",  "SP_54",
   "SP",  "Extreme",  "SP_40"
@@ -518,6 +518,29 @@ fish_groups <- fish_groups %>%
     lake = factor(lake, levels = c("ES", "SP")),
     type = factor(type, levels = c("Average", "Extreme"))
   )
+
+# Shared look for the four habitat rows: larger axis text, and each row
+# outlined so the habitats read as separate blocks. Column strips
+# (lake / fish type) are shown on the top row only.
+lake_labels <- c(ES = "Escanaba", SP = "Sparkling")
+
+density_row_theme <- theme_classic(base_size = 14) +
+  theme(
+    axis.text  = element_text(size = 12, colour = "black"),
+    axis.title = element_text(size = 14),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 13, face = "bold"),
+    panel.spacing.x = unit(1, "lines"),
+    plot.background = element_rect(fill = "white", colour = "black", linewidth = 0.9),
+    plot.margin = margin(8, 12, 8, 8)
+  )
+
+no_strip <- theme(strip.text = element_blank())
+
+density_facets <- facet_grid(
+  ~ lake + type,
+  labeller = labeller(lake = lake_labels, .multi_line = FALSE)
+)
 
 depth_plot <- ggplot() +
   
@@ -548,9 +571,9 @@ depth_plot <- ggplot() +
     linewidth = 1
   ) +
   
-  facet_grid(~ lake + type) +
+  density_facets +
   scale_y_reverse() +
-  theme_classic() +
+  density_row_theme +
   labs(x = "Density", y = "Depth (m)")
 
 temp_plot <- ggplot() +
@@ -585,8 +608,8 @@ temp_plot <- ggplot() +
     linewidth = 1
   ) +
   
-  facet_grid(~ lake + type) +
-  theme_classic() +
+  density_facets +
+  density_row_theme + no_strip +
   labs(x = "Temperature (°C)", y = "Proportion")
 
 light_plot <- ggplot() +
@@ -609,11 +632,6 @@ light_plot <- ggplot() +
     color = "steelblue",
     linetype = "dashed"
   ) +
-  scale_x_log10(
-    breaks = 10^(-1:5),
-    labels = scales::label_number()
-  ) +
-  coord_cartesian(xlim = c(1e-1, 1e5)) +
   geom_line(
     data = bind_rows(
       fish_light_ind_ES_day %>% mutate(lake = "ES"),
@@ -625,10 +643,15 @@ light_plot <- ggplot() +
     linewidth = 1
   ) +
   
-  scale_x_log10() +
-  facet_grid(~ lake + type) +
-  theme_classic() +
-  labs(x = "Light (lux)", y = "Proportion")
+  # every other decade, so the larger labels don't collide
+  scale_x_log10(
+    breaks = 10^c(-1, 1, 3, 5),
+    labels = scales::label_log()
+  ) +
+  coord_cartesian(xlim = c(1e-1, 1e5)) +
+  density_facets +
+  density_row_theme + no_strip +
+  labs(x = "Daytime light (lux)", y = "Proportion")
 
 do_plot <- ggplot() +
   
@@ -662,23 +685,25 @@ do_plot <- ggplot() +
     linewidth = 1
   ) +
   
-  facet_grid(~ lake + type) +
-  theme_classic() +
-  labs(x = "Dissolved Oxygen (mg/L)", y = "Proportion")
-
+  density_facets +
+  density_row_theme + no_strip +
+  labs(x = "Dissolved oxygen (mg/L)", y = "Proportion")
 
 
 final_plot <- depth_plot /
               temp_plot /
               light_plot /
-              do_plot
+              do_plot +
+  plot_layout(heights = c(1.15, 1, 1, 1))
 
 final_plot
 
-depth_plot
-temp_plot
-light_plot
-do_plot
+density_fig_dir <- "figures/habitat_density"
+dir.create(density_fig_dir, recursive = TRUE, showWarnings = FALSE)
+ggsave(file.path(density_fig_dir, "selected_fish_density.png"), final_plot,
+       width = 12, height = 13, dpi = 300)
+ggsave(file.path(density_fig_dir, "selected_fish_density.pdf"), final_plot,
+       width = 12, height = 13)
 
 ####Per-lake plots for all individuals####
 
@@ -1708,145 +1733,7 @@ habitat_use <- bind_rows(
 # 2. FUNCTION TO CALCULATE LEAVE-ONE-FISH-OUT OVL
 # ------------------------------------------------------------
 
-calculate_ovl <- function(df,
-                          n_grid = 500,
-                          n_min = 20) {
-  
-  # Remove missing/non-finite observations
-  df <- df %>%
-    filter(is.finite(value))
-  
-  # Common range for all fish in this lake/habitat
-  x_min <- min(df$value, na.rm = TRUE)
-  x_max <- max(df$value, na.rm = TRUE)
-  
-  # Common x-axis
-  x_grid <- seq(
-    x_min,
-    x_max,
-    length.out = n_grid
-  )
-  
-  # ----------------------------------------------------------
-  # Individual kernel densities
-  # ----------------------------------------------------------
-  
-  ind_dens <- df %>%
-    group_by(fish_id, lake) %>%
-    group_modify(~ {
-      
-      values <- .x$value
-      
-      # Require enough observations and variation
-      if (
-        length(values) < n_min ||
-        length(unique(values)) < 2
-      ) {
-        return(tibble())
-      }
-      
-      d <- density(
-        values,
-        from = x_min,
-        to = x_max,
-        n = n_grid
-      )
-      
-      # Explicitly normalize area to 1
-      area <- sum(
-        diff(d$x) *
-          (
-            head(d$y, -1) +
-              tail(d$y, -1)
-          ) / 2
-      )
-      
-      tibble(
-        x = d$x,
-        density = d$y / area
-      )
-      
-    }) %>%
-    ungroup()
-  
-  
-  # ----------------------------------------------------------
-  # Population density
-  #
-  # Every fish receives equal weight.
-  # ----------------------------------------------------------
-  
-  pop_dens <- ind_dens %>%
-    group_by(lake, x) %>%
-    summarise(
-      pop_density = mean(density),
-      n_fish = n(),
-      .groups = "drop"
-    )
-  
-  
-  # ----------------------------------------------------------
-  # Leave-one-fish-out population density
-  #
-  # f[-i](x) =
-  # [N * f_pop(x) - f_i(x)] / (N - 1)
-  #
-  # This prevents each fish from contributing to its own
-  # reference population distribution.
-  # ----------------------------------------------------------
-  
-  loo_dens <- ind_dens %>%
-    left_join(
-      pop_dens,
-      by = c("lake", "x")
-    ) %>%
-    mutate(
-      loo_population_density =
-        if_else(
-          n_fish > 1,
-          (n_fish * pop_density - density) /
-            (n_fish - 1),
-          NA_real_
-        ),
-      
-      # Guard against tiny negative values caused by
-      # floating-point precision
-      loo_population_density =
-        pmax(loo_population_density, 0)
-    )
-  
-  
-  # ----------------------------------------------------------
-  # Calculate OVL
-  #
-  # OVL = integral of the minimum of the two densities
-  # ----------------------------------------------------------
-  
-  ovl <- loo_dens %>%
-    group_by(lake, fish_id) %>%
-    arrange(x) %>%
-    summarise(
-      
-      OVL = sum(
-        diff(x) *
-          (
-            pmin(
-              head(density, -1),
-              head(loo_population_density, -1)
-            ) +
-              pmin(
-                tail(density, -1),
-                tail(loo_population_density, -1)
-              )
-          ) / 2,
-        na.rm = TRUE
-      ),
-      
-      .groups = "drop"
-    )
-  
-  ovl
-}
+# calculate_ovl() (leave-one-fish-out OVL) now lives in 00_functions.R
 
 
 # ------------------------------------------------------------
@@ -1926,35 +1813,43 @@ ovl_summary
 # 7. PLOT THE FINAL OVL VALUES
 # ------------------------------------------------------------
 
-ggplot(
-  ovl_results,
-  aes(
-    x = habitat,
-    y = OVL
+# Boxplots per habitat, with each fish's OVL values joined across the
+# four habitats (thin grey lines) so individual trends stay visible.
+ovl_plot_df <- ovl_results %>%
+  mutate(
+    habitat = factor(habitat, levels = c("Temperature", "Depth", "Light", "Oxygen")),
+    lake_name = factor(c(ES = "Escanaba", SP = "Sparkling")[lake],
+                       levels = c("Escanaba", "Sparkling"))
   )
-) +
-  geom_boxplot(
-    width = 0.55,
-    outlier.shape = NA,
-    alpha = 0.2
-  ) +
-  geom_jitter(
-    width = 0.12,
-    height = 0,
-    alpha = 0.55,
-    size = 2
-  ) +
-  facet_wrap(~lake) +
-  scale_y_continuous(
-    limits = c(0, 1),
-    breaks = seq(0, 1, 0.2)
-  ) +
-  theme_classic() +
-  labs(
-    x = NULL,
-    y = "Overlap coefficient (OVL)",
-    title = "Individual habitat-use overlap with population use"
+
+p_ovl_trends <- ggplot(ovl_plot_df, aes(x = habitat, y = OVL)) +
+  # individual trends
+  geom_line(aes(group = fish_id), colour = "grey55", linewidth = 0.45, alpha = 0.8) +
+  geom_point(colour = "grey40", size = 1.6, alpha = 0.8) +
+  # distribution per habitat, unfilled so the lines show through
+  geom_boxplot(width = 0.45, outlier.shape = NA, fill = NA,
+               colour = "black", linewidth = 0.7) +
+  facet_wrap(~ lake_name) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  labs(x = NULL, y = "Overlap with population use (OVL)") +
+  theme_classic(base_size = 14) +
+  theme(
+    axis.text = element_text(size = 12, colour = "black"),
+    axis.title = element_text(size = 14),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 13, face = "bold"),
+    panel.border = element_rect(fill = NA, colour = "black", linewidth = 0.6),
+    axis.line = element_blank()
   )
+
+p_ovl_trends
+
+ovl_fig_dir <- "figures/ovl"
+dir.create(ovl_fig_dir, recursive = TRUE, showWarnings = FALSE)
+ggsave(file.path(ovl_fig_dir, "individual_ovl_trends.png"), p_ovl_trends,
+       width = 11, height = 5, dpi = 300)
+ggsave(file.path(ovl_fig_dir, "individual_ovl_trends.pdf"), p_ovl_trends,
+       width = 11, height = 5)
 
 ovl_results
 ovl_summary
@@ -4152,3 +4047,36 @@ ggplot(
   )
 
 
+
+
+
+# ============================================================
+# Save per-fish habitat traits for 05_habitat_consequence_link.R
+# (one row per fish: OVL and directional shift for each habitat
+# dimension, plus PCA scores of the directional shifts)
+# ============================================================
+
+fish_habitat_traits <- ovl_wide %>%
+  mutate(fish_id = as.character(fish_id), lake = as.character(lake)) %>%
+  rename_with(~ paste0("ovl_", tolower(.x)),
+              c(Temperature, Depth, Light, Oxygen)) %>%
+  left_join(
+    directional_results %>%
+      ungroup() %>%
+      transmute(fish_id = as.character(fish_id),
+                habitat = paste0("shift_", tolower(as.character(habitat))),
+                delta_mean) %>%
+      pivot_wider(names_from = habitat, values_from = delta_mean),
+    by = "fish_id"
+  ) %>%
+  left_join(
+    pca_scores %>% transmute(fish_id = as.character(fish_id), PC1, PC2),
+    by = "fish_id"
+  )
+
+save_derived(fish_habitat_traits, "fish_habitat_traits")
+save_derived(
+  list(loadings = pca_loadings,
+       variance_explained = summary(pca_mod)$importance[2, ]),
+  "habitat_pca"
+)
